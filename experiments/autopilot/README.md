@@ -32,6 +32,9 @@ endpoints as the studio and imports the studio's decision rules from
 | `node sensitivity.mjs --tex <dir>` | Re-score all evaluations under other assertion weights and thresholds |
 | `node analysis.mjs --tex <dir>` | Offline re-selection under both selection rules, Fisher tests, robustness of the strategy comparison |
 | `node audit-assertions.mjs sample` / `report --tex <dir>` | Draw the audit sample of failed assertions / summarize the manual labels |
+| `node audit.mjs [--delete]` | Find result files contaminated by machine suspension (a case longer than twice the execution timeout); `--delete` removes them so the run scripts repeat them |
+| `node generalization-gap.mjs <resultsDir> [out.dat]` | Development vs. held-out pass-rate change of every frontier candidate relative to its search's baseline, overall and per round |
+| `node export-prompts.mjs --out <thesis>/AIRStudentThesis/prompts` | Export the system prompts verbatim from the server sources, one text file per prompt, for the thesis appendix |
 
 The searches are run with the earlier `cost_first` selection rule (`DEFAULT_SETTINGS.selectionRule`
 in `lib/runner.mjs`), so that all strategies are comparable; `analysis.mjs` re-selects every search
