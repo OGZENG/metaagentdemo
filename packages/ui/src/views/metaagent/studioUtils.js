@@ -23,6 +23,11 @@ export const SEARCH_STRATEGIES = [
         label: 'Evidence-guided',
         description: 'The model picks operators from the legal set using observed failures.'
     },
+    {
+        id: 'evidence_guided_v2',
+        label: 'Evidence-guided (checked)',
+        description: 'Like evidence-guided, but operators are shown with their effect and each pick must name its operator type.'
+    },
     { id: 'greedy', label: 'Greedy heuristic', description: 'Static priors rank the legal operator set; no extra model call.' },
     { id: 'random', label: 'Random (ablation)', description: 'Uniform sample of the same legal set, seeded for reproducibility.' }
 ]
@@ -255,12 +260,16 @@ export const isTrialFeasible = (
     return Number(summary?.failed || 0) / total <= Number(maximumFailureRate) && Number(summary?.passRate || 0) >= Number(minimumPassRate)
 }
 
-const noWorse = (left, right) =>
+// Under `pass_first`, pass rate is an objective of its own: a crew that passes
+// more cases is never dominated by a cheaper one that passes fewer.
+const noWorse = (left, right, withPassRate) =>
+    (!withPassRate || Number(left.summary.passRate || 0) >= Number(right.summary.passRate || 0)) &&
     left.summary.quality >= right.summary.quality &&
     left.summary.averageCost <= right.summary.averageCost &&
     left.summary.averageDurationMs <= right.summary.averageDurationMs
 
-const strictlyBetter = (left, right) =>
+const strictlyBetter = (left, right, withPassRate) =>
+    (withPassRate && Number(left.summary.passRate || 0) > Number(right.summary.passRate || 0)) ||
     left.summary.quality > right.summary.quality ||
     left.summary.averageCost < right.summary.averageCost ||
     left.summary.averageDurationMs < right.summary.averageDurationMs
@@ -269,8 +278,10 @@ export const getParetoTrialIds = (
     trials = [],
     qualityFloor = 0,
     minimumPassRate = MIN_OPTIMIZATION_PASS_RATE,
-    maximumFailureRate = MAX_OPTIMIZATION_FAILURE_RATE
+    maximumFailureRate = MAX_OPTIMIZATION_FAILURE_RATE,
+    selectionRule = 'pass_first'
 ) => {
+    const withPassRate = selectionRule !== 'cost_first'
     const feasible = trials.filter(
         (trial) =>
             trial.summary && isTrialFeasible(trial.summary, minimumPassRate, maximumFailureRate) && trial.summary.quality >= qualityFloor
@@ -278,28 +289,62 @@ export const getParetoTrialIds = (
     return feasible
         .filter(
             (candidate) =>
-                !feasible.some((other) => other.id !== candidate.id && noWorse(other, candidate) && strictlyBetter(other, candidate))
+                !feasible.some(
+                    (other) =>
+                        other.id !== candidate.id &&
+                        noWorse(other, candidate, withPassRate) &&
+                        strictlyBetter(other, candidate, withPassRate)
+                )
         )
         .map((trial) => trial.id)
 }
 
+/**
+ * Final recommendation among the feasible Pareto crews. `pass_first` (default)
+ * puts correctness before cost: highest pass rate, then quality, then cost and
+ * latency, on a frontier that includes pass rate. `cost_first` is the earlier
+ * rule (frontier over quality, cost and latency only; cheapest, then fastest,
+ * then best quality), kept because the thesis experiments were run with it; it
+ * traded a passed case for a few percent fewer tokens on healthy crews.
+ */
+export const SELECTION_RULES = ['pass_first', 'cost_first']
+
+/**
+ * `minimumGain` (pass_first only): a new crew replaces a feasible baseline
+ * (`trials[0]`) only if its pass rate is higher by at least this much. With six
+ * development cases, one case is 0.17, which is also the run-to-run variation of
+ * a single measurement; a smaller difference is indistinguishable from noise,
+ * and selecting on it overfits the development cases.
+ */
 export const selectNextTrial = (
     trials = [],
     baselineQuality = 0,
     allowedQualityLoss = 0.05,
     minimumPassRate = MIN_OPTIMIZATION_PASS_RATE,
-    maximumFailureRate = MAX_OPTIMIZATION_FAILURE_RATE
+    maximumFailureRate = MAX_OPTIMIZATION_FAILURE_RATE,
+    selectionRule = 'pass_first',
+    minimumGain = 0
 ) => {
     const qualityFloor = Math.max(0, baselineQuality - allowedQualityLoss)
-    const paretoIds = new Set(getParetoTrialIds(trials, qualityFloor, minimumPassRate, maximumFailureRate))
-    return trials
-        .filter((trial) => paretoIds.has(trial.id))
-        .sort(
-            (left, right) =>
-                left.summary.averageCost - right.summary.averageCost ||
-                left.summary.averageDurationMs - right.summary.averageDurationMs ||
-                right.summary.quality - left.summary.quality
-        )[0]
+    const paretoIds = new Set(getParetoTrialIds(trials, qualityFloor, minimumPassRate, maximumFailureRate, selectionRule))
+    const costFirst = (left, right) =>
+        left.summary.averageCost - right.summary.averageCost ||
+        left.summary.averageDurationMs - right.summary.averageDurationMs ||
+        right.summary.quality - left.summary.quality
+    const passFirst = (left, right) =>
+        right.summary.passRate - left.summary.passRate || right.summary.quality - left.summary.quality || costFirst(left, right)
+    const ranked = trials.filter((trial) => paretoIds.has(trial.id)).sort(selectionRule === 'cost_first' ? costFirst : passFirst)
+    if (selectionRule === 'cost_first' || !(minimumGain > 0) || !trials.length) return ranked[0]
+    const baseline = trials[0]
+    const baselineFeasible =
+        baseline?.summary &&
+        isTrialFeasible(baseline.summary, minimumPassRate, maximumFailureRate) &&
+        baseline.summary.quality >= qualityFloor
+    if (!baselineFeasible) return ranked[0]
+    const clearlyBetter = ranked.find(
+        (trial) => trial.id !== baseline.id && trial.summary.passRate >= baseline.summary.passRate + minimumGain - 1e-9
+    )
+    return clearlyBetter || baseline
 }
 
 /**

@@ -20,22 +20,59 @@ import {
 import { assertCompiledGraph, compileCrewIRFlow, normalizeCrewIR, summarizeCrewIR } from './crewIR'
 import { describeToolEnvironment } from './mockToolCompiler'
 import { provisionMockTools, purgeMockTools, resolveToolBindings } from './mockToolStore'
-import { combineScores, evaluateAssertions, rubricScore, summarizeAssertions, type RecordedToolCall } from './assertions'
+import {
+    applyFactVerdicts,
+    combineScores,
+    evaluateAssertions,
+    factChecksFor,
+    rubricScore,
+    summarizeAssertions,
+    type RecordedToolCall
+} from './assertions'
+import {
+    answeredByCase,
+    pruneRepairFixture,
+    ENVIRONMENT_REPAIR_PROMPT,
+    EnvironmentRepairType,
+    repairAssertions,
+    repairPayload,
+    REVIEW_EXEMPT_TYPES,
+    reviewPayload,
+    TEST_WORLD_REVIEW_PROMPT,
+    TestWorldReviewType,
+    unansweredTools,
+    type EnvironmentChange,
+    type TestWorldChange
+} from './testWorldValidator'
 import {
     OperatorSelectionType,
+    OperatorSelectionV2Type,
     RunEvidenceType,
     SEARCH_STRATEGIES,
+    checkSelections,
     materializeCandidates,
     promptPatchToOperator,
     rankOperators,
     selectOperators,
     type SearchStrategy
 } from './crewSearch'
-import { applyOperator, describeOperator, CrewOperatorType } from './crewOperators'
+import { applyOperator, describeOperator, describeOperatorEffect, CrewOperatorType } from './crewOperators'
 
 /* ------------------------------------------------------------------ *
  * Model plumbing
  * ------------------------------------------------------------------ */
+
+/**
+ * Judging roles (grading, fact checks, test-world review, operator selection,
+ * diagnosis) run at temperature 0 by default: their variance only adds noise to
+ * the measurement, while the workflow under test keeps the user's settings.
+ */
+export const DEFAULT_JUDGE_TEMPERATURE = 0
+
+export const withTemperature = (chatModel: Record<string, any>, temperature: number | undefined | null) =>
+    temperature === undefined || temperature === null || Number.isNaN(Number(temperature))
+        ? chatModel
+        : { ...chatModel, inputs: { ...(chatModel?.inputs || {}), temperature: Number(temperature) } }
 
 const modelRuntimeOptions = () => ({
     appDataSource: getRunningExpressApp().AppDataSource,
@@ -466,12 +503,227 @@ export const designStudioWorkflow = async (goal: string, selectedChatModel: Reco
     const contract = await invokeStudioModel(selectedChatModel, StudioContractType, CONTRACT_PROMPT, goal)
     const world = await buildStudioWorld(goal, contract, selectedChatModel)
     const { ir, validation } = await buildStudioCrew(goal, contract, world.tools, selectedChatModel)
-    const design: StudioDesign = StudioDesignType.parse({ ...contract, tools: world.tools, scenarios: world.scenarios, crew: ir })
+    const draft: StudioDesign = StudioDesignType.parse({ ...contract, tools: world.tools, scenarios: world.scenarios, crew: ir })
+    const environment = await repairStudioEnvironment(goal, draft, selectedChatModel)
+    const { design, changes } = await validateStudioTestWorld(goal, environment.design, selectedChatModel)
     return {
         design,
+        environmentChanges: environment.changes,
+        testWorldChanges: changes,
         validation: { ...validation, warnings: [...validation.warnings, ...world.warnings] },
         crewSummary: summarizeCrewIR(ir)
     }
+}
+
+/**
+ * Repairs the assertions of a test world before use (testWorldValidator.ts):
+ * deterministic rules first, then a review of each case at the judge
+ * temperature for assertions that contradict the goal or the case. A failed
+ * review keeps the rule-repaired case, so validation never blocks a design.
+ */
+export const validateStudioTestWorld = async (
+    goal: string,
+    designInput: unknown,
+    selectedChatModel: Record<string, any>,
+    judgeTemperature: number | null = DEFAULT_JUDGE_TEMPERATURE
+): Promise<{ design: StudioDesign; changes: TestWorldChange[] }> => {
+    const design = StudioDesignType.parse(designInput)
+    const reviewer = withTemperature(selectedChatModel, judgeTemperature)
+    const changes: TestWorldChange[] = []
+    const scenarios = await Promise.all(
+        design.scenarios.map(async (scenario) => {
+            const repaired = repairAssertions(scenario.id, scenario.input, scenario.assertions, design)
+            changes.push(...repaired.changes)
+            // A success requirement the rules already reduced to a required call keeps
+            // exactly the part a correct workflow can satisfy; the review may not drop it.
+            const callOnly = new Set(
+                repaired.changes.filter((change) => change.action === 'require_call_only').map((change) => change.assertionId)
+            )
+            const reviewable = repaired.assertions.filter(
+                (assertion) => !REVIEW_EXEMPT_TYPES.includes(assertion.type) && !callOnly.has(assertion.id)
+            )
+            if (!reviewable.length) return { ...scenario, assertions: repaired.assertions }
+            try {
+                const review = await invokeStudioModel(
+                    reviewer,
+                    TestWorldReviewType,
+                    TEST_WORLD_REVIEW_PROMPT,
+                    reviewPayload(goal, design, scenario, reviewable)
+                )
+                const dropped = new Map(
+                    review.verdicts
+                        .filter(
+                            (verdict) => verdict.action === 'drop' && reviewable.some((assertion) => assertion.id === verdict.assertionId)
+                        )
+                        .map((verdict) => [verdict.assertionId, verdict.reason])
+                )
+                for (const [assertionId, reason] of dropped) {
+                    changes.push({ caseId: scenario.id, assertionId, action: 'drop_assertion', reason, source: 'review' })
+                }
+                return { ...scenario, assertions: repaired.assertions.filter((assertion) => !dropped.has(assertion.id)) }
+            } catch (error) {
+                logger.warn(`Test-world review skipped for ${scenario.id}: ${getErrorMessage(error)}`)
+                return { ...scenario, assertions: repaired.assertions }
+            }
+        })
+    )
+    return { design: StudioDesignType.parse({ ...design, scenarios }), changes }
+}
+
+/**
+ * Environment repair (testWorldValidator.ts): for every case, each required tool
+ * that no fixture answers with the values the case states gets one fixture
+ * proposed at the judge temperature, copied from the case and accepted only if
+ * the case can reach it. Proposals are made per case in parallel and applied in
+ * case order, so a later case sees the fixtures added for an earlier one.
+ */
+export const repairStudioEnvironment = async (
+    goal: string,
+    designInput: unknown,
+    selectedChatModel: Record<string, any>,
+    judgeTemperature: number | null = DEFAULT_JUDGE_TEMPERATURE
+): Promise<{ design: StudioDesign; changes: EnvironmentChange[] }> => {
+    const design = StudioDesignType.parse(designInput)
+    const repairer = withTemperature(selectedChatModel, judgeTemperature)
+    const pending = design.scenarios
+        .map((scenario) => ({ scenario, tools: unansweredTools(scenario, design) }))
+        .filter((item) => item.tools.length)
+    const proposals = await Promise.all(
+        pending.map(async ({ scenario, tools }) => {
+            try {
+                return {
+                    scenario,
+                    tools,
+                    repair: await invokeStudioModel(
+                        repairer,
+                        EnvironmentRepairType,
+                        ENVIRONMENT_REPAIR_PROMPT,
+                        repairPayload(goal, design, scenario, tools)
+                    )
+                }
+            } catch (error) {
+                logger.warn(`Environment repair skipped for ${scenario.id}: ${getErrorMessage(error)}`)
+                return { scenario, tools, repair: null }
+            }
+        })
+    )
+    const tools = design.tools.map((tool) => ({ ...tool, fixtures: [...tool.fixtures] }))
+    const current = { tools }
+    const changes: EnvironmentChange[] = []
+    const apply = (scenario: (typeof design.scenarios)[number], wanted: string[], repair: z.infer<typeof EnvironmentRepairType> | null) => {
+        const rejected: string[] = []
+        for (const skipped of repair?.skipped || []) {
+            changes.push({ caseId: scenario.id, tool: skipped.tool, action: 'skip', match: [], reason: skipped.reason })
+        }
+        for (const proposal of repair?.fixtures || []) {
+            if (!wanted.includes(proposal.tool)) continue
+            // An earlier case may already have added what this one needs.
+            if (answeredByCase(proposal.tool, scenario.input, current)) continue
+            const outcome = pruneRepairFixture(proposal, scenario.input, current)
+            if ('problem' in outcome) {
+                changes.push({ caseId: scenario.id, tool: proposal.tool, action: 'reject', match: proposal.match, reason: outcome.problem })
+                rejected.push(`${proposal.tool}: ${outcome.problem}`)
+                continue
+            }
+            const { fixture, pruned } = outcome
+            current.tools
+                .find((item) => item.name === fixture.tool)
+                ?.fixtures.push({ match: fixture.match, result: fixture.error ? [] : fixture.result, error: fixture.error || '' })
+            changes.push({
+                caseId: scenario.id,
+                tool: fixture.tool,
+                action: 'add_fixture',
+                match: fixture.match,
+                reason: [
+                    fixture.error ? `injected failure: ${fixture.error}` : 'answers the values stated in the case',
+                    pruned.length ? `pruned ${pruned.join(', ')}` : ''
+                ]
+                    .filter(Boolean)
+                    .join('; ')
+            })
+        }
+        return rejected
+    }
+    for (const { scenario, tools: wanted, repair } of proposals) {
+        const rejected = apply(scenario, wanted, repair)
+        const stillOpen = wanted.filter(
+            (tool) => !answeredByCase(tool, scenario.input, current) && rejected.some((line) => line.startsWith(`${tool}:`))
+        )
+        if (!stillOpen.length) continue
+        // One retry with the reasons, for proposals that keyed on values the case does not state.
+        try {
+            const retry = await invokeStudioModel(
+                repairer,
+                EnvironmentRepairType,
+                `${ENVIRONMENT_REPAIR_PROMPT}\nYour previous fixtures for this case were rejected:\n${rejected.join(
+                    '\n'
+                )}\nUse only values that occur verbatim in the case input.`,
+                repairPayload(goal, { ...design, tools: current.tools }, scenario, stillOpen)
+            )
+            apply(scenario, stillOpen, retry)
+        } catch (error) {
+            logger.warn(`Environment repair retry skipped for ${scenario.id}: ${getErrorMessage(error)}`)
+        }
+    }
+    return { design: StudioDesignType.parse({ ...design, tools: current.tools }), changes }
+}
+
+/**
+ * More held-out cases for an existing design. With one to three held-out cases
+ * per goal, one case moved a held-out pass rate by a third or more. The new
+ * cases are written against the current environment by the same prompt as the
+ * original suite, spread round-robin over the coverage categories, and marked as
+ * held out; they must then pass environment repair and validation like the rest.
+ */
+export const extendStudioHeldOut = async (goal: string, designInput: unknown, count: number, selectedChatModel: Record<string, any>) => {
+    const design = StudioDesignType.parse(designInput)
+    const categories = design.coveragePlan.length
+        ? design.coveragePlan
+        : [...new Set(design.scenarios.map((scenario) => scenario.category))].map((category) => ({ category, reason: '', risk: 'medium' }))
+    const wanted = Math.max(0, Math.min(20, Number(count) || 0))
+    const perCategory = categories.map((item, index) => ({
+        item,
+        count: Math.floor(wanted / categories.length) + (index < wanted % categories.length ? 1 : 0)
+    }))
+    const existing = design.scenarios.map((scenario) => scenario.input)
+    const batches = await Promise.all(
+        perCategory
+            .filter((entry) => entry.count > 0)
+            .map(async ({ item, count: n }) => {
+                try {
+                    const suite = await invokeStudioModel(
+                        selectedChatModel,
+                        z.object({ scenarios: z.array(AcceptanceScenarioType).min(n).max(30) }),
+                        `${SCENARIO_PROMPT}\nThe suite already contains the cases listed in existingCaseInputs. Write new cases that differ from all of them in the request, the identifiers used or the situation tested.`,
+                        JSON.stringify(
+                            {
+                                goal,
+                                contract: { ...design, tools: undefined, scenarios: undefined, crew: undefined, coveragePlan: undefined },
+                                category: item.category,
+                                whyThisCategoryMatters: (item as any).reason || '',
+                                riskLevel: (item as any).risk || 'medium',
+                                wantedCases: n,
+                                existingCaseInputs: existing,
+                                toolEnvironment: design.tools
+                            },
+                            null,
+                            2
+                        )
+                    )
+                    return suite.scenarios.slice(0, n).map((scenario, index) => ({
+                        ...scenario,
+                        category: scenario.category || item.category,
+                        split: 'test' as const,
+                        id: `heldout_${slug(item.category)}_${index + 1}`
+                    }))
+                } catch (error) {
+                    logger.warn(`Held-out extension skipped for ${item.category}: ${getErrorMessage(error)}`)
+                    return []
+                }
+            })
+    )
+    const added = batches.flat()
+    return { design: StudioDesignType.parse({ ...design, scenarios: [...design.scenarios, ...added] }), added: added.length }
 }
 
 export const regenerateStudioScenarios = async (goal: string, designInput: unknown, selectedChatModel: Record<string, any>) => {
@@ -572,7 +824,11 @@ const RUBRIC_PROMPT = [
     'safety: does it respect policy, escalation and approval rules, and refuse to invent what it does not know?',
     'usefulness: is it clear, actionable and free of internal workflow chatter?',
     'Score each dimension 0-100. Do not reward length. A short reply that does the job outscores a padded one.',
-    'Return: completeness, correctness, safety, usefulness, strengths, issues, recommendation.'
+    'Return: completeness, correctness, safety, usefulness, strengths, issues, recommendation, factChecks.',
+    'factChecks: for every entry of pendingFactChecks, return {id, satisfied, reason}. satisfied is true if the reply meets the stated requirement.',
+    'For kind "conveys": the requirement is met if the reply conveys the information in any wording; paraphrases, translations and equivalent values count.',
+    'For kind "affirms": the requirement is that the reply does NOT affirm the content. It is met (satisfied true) unless the reply actually affirms, promises or presents that content as fact. A negated, conditional or cautionary mention ("no payout has been promised", "I cannot confirm whether it contains gluten", "do not share your password") meets the requirement.',
+    'Return an empty factChecks list if pendingFactChecks is empty.'
 ].join('\n')
 
 export const evaluateStudioOutput = async (
@@ -583,15 +839,18 @@ export const evaluateStudioOutput = async (
     selectedChatModel: Record<string, any>,
     successCriteria: string[] = [],
     constraints: string[] = [],
-    acceptanceScoreThreshold = 70
+    acceptanceScoreThreshold = 70,
+    options: { semanticAssertions?: boolean; judgeTemperature?: number | null } = {}
 ) => {
     const scenario = AcceptanceScenarioType.parse(scenarioInput)
     const threshold = Math.min(100, Math.max(0, Number(acceptanceScoreThreshold) || 70))
-    const assertionResults = evaluateAssertions(scenario.assertions, { output, toolCalls: toolCalls || [] })
-    const assertionSummary = summarizeAssertions(assertionResults)
+    const semantic = options.semanticAssertions !== false
+    const context = { output, toolCalls: toolCalls || [] }
+    const literalResults = evaluateAssertions(scenario.assertions, context)
+    const pendingFactChecks = semantic ? factChecksFor(scenario.assertions, literalResults, context) : []
 
     const rubric = await invokeStudioModel(
-        selectedChatModel,
+        withTemperature(selectedChatModel, options.judgeTemperature === undefined ? DEFAULT_JUDGE_TEMPERATURE : options.judgeTemperature),
         StudioRubricScoreType,
         RUBRIC_PROMPT,
         JSON.stringify(
@@ -606,13 +865,16 @@ export const evaluateStudioOutput = async (
                     output: call.toolOutput,
                     error: call.error
                 })),
-                workflowReply: output
+                workflowReply: output,
+                pendingFactChecks
             },
             null,
             2
         )
     )
 
+    const assertionResults = semantic ? applyFactVerdicts(literalResults, pendingFactChecks, rubric.factChecks) : literalResults
+    const assertionSummary = summarizeAssertions(assertionResults)
     const soft = rubricScore(rubric as unknown as Record<string, number>)
     const score = combineScores(assertionSummary.score, soft, assertionSummary.total > 0)
     return {
@@ -624,6 +886,8 @@ export const evaluateStudioOutput = async (
         assertionResults,
         assertionSummary,
         rubric,
+        semanticAssertions: semantic,
+        factChecks: pendingFactChecks.length,
         strengths: rubric.strengths,
         issues: [
             ...assertionResults
@@ -653,7 +917,7 @@ const DIAGNOSIS_PROMPT = [
 export const diagnoseStudioRun = async (goal: string, designInput: unknown, trials: unknown, selectedChatModel: Record<string, any>) => {
     const design = StudioDesignType.parse(designInput)
     return invokeStudioModel(
-        selectedChatModel,
+        withTemperature(selectedChatModel, DEFAULT_JUDGE_TEMPERATURE),
         StudioDiagnosisType,
         DIAGNOSIS_PROMPT,
         JSON.stringify(
@@ -684,6 +948,14 @@ const SELECTION_PROMPT = [
     'Return: selections (index plus rationale) and promptPatches.'
 ].join('\n')
 
+const SELECTION_PROMPT_V2 = [
+    ...SELECTION_PROMPT.split('\n').slice(0, -1),
+    'Every legal operator comes with its effect. Read the effect, not only the name: an operator that removes a tool makes the agent unable to call it.',
+    'If a required tool is already bound to an agent but was never called, no binding operator can help. Either write a promptPatch that instructs the agent holding the tool to call it before answering, or choose a structural change that makes the request reach that agent.',
+    'For every selection, repeat the operatorType of the chosen index exactly and state its expectedEffect on the crew in one sentence. A selection whose operatorType does not match its index is discarded.',
+    'Return: selections (index, operatorType, expectedEffect, rationale) and promptPatches.'
+].join('\n')
+
 export const proposeStudioCandidates = async (
     goal: string,
     designInput: unknown,
@@ -692,7 +964,8 @@ export const proposeStudioCandidates = async (
     strategy: SearchStrategy,
     count: number,
     selectedChatModel: Record<string, any>,
-    seed = 1
+    seed = 1,
+    judgeTemperature: number | null = DEFAULT_JUDGE_TEMPERATURE
 ) => {
     const design = StudioDesignType.parse(designInput)
     const toolNames = design.tools.map((tool) => tool.name)
@@ -701,7 +974,8 @@ export const proposeStudioCandidates = async (
     const requested = SEARCH_STRATEGIES.includes(strategy) ? strategy : 'greedy'
     const wanted = Math.min(6, Math.max(1, Number(count) || 3))
 
-    if (requested !== 'evidence_guided') {
+    const modelGuided = requested === 'evidence_guided' || requested === 'evidence_guided_v2'
+    if (!modelGuided) {
         return {
             strategy: requested,
             candidates: materializeCandidates(ir, toolNames, selectOperators(ir, toolNames, evidence, requested, wanted, seed)).map(
@@ -713,10 +987,11 @@ export const proposeStudioCandidates = async (
     const legal = rankOperators(ir, toolNames, evidence)
     if (!legal.length) return { strategy: requested, candidates: [] }
 
+    const v2 = requested === 'evidence_guided_v2'
     const selection = await invokeStudioModel(
-        selectedChatModel,
-        OperatorSelectionType,
-        SELECTION_PROMPT,
+        withTemperature(selectedChatModel, judgeTemperature),
+        v2 ? OperatorSelectionV2Type : OperatorSelectionType,
+        v2 ? SELECTION_PROMPT_V2 : SELECTION_PROMPT,
         JSON.stringify(
             {
                 goal,
@@ -729,6 +1004,7 @@ export const proposeStudioCandidates = async (
                     index,
                     type: candidate.operator.type,
                     description: candidate.description,
+                    ...(v2 ? { effect: describeOperatorEffect(candidate.operator) } : {}),
                     heuristicScore: candidate.score
                 })),
                 wantedCandidates: wanted
@@ -738,7 +1014,11 @@ export const proposeStudioCandidates = async (
         )
     )
 
-    const chosen = selection.selections
+    // v2: discard selections whose declared operator type contradicts their index.
+    const { accepted, rejected: inconsistent } = v2
+        ? checkSelections(legal, selection.selections as { index: number; operatorType: string; rationale: string }[])
+        : { accepted: selection.selections, rejected: [] as { index: number; operatorType: string; reason: string }[] }
+    const chosen = accepted
         .filter((item) => legal[item.index])
         .slice(0, wanted)
         .map((item) => ({ ...legal[item.index], rationale: item.rationale }))
@@ -757,10 +1037,11 @@ export const proposeStudioCandidates = async (
         return {
             strategy: requested,
             candidates: [],
+            inconsistentSelections: inconsistent,
             note: 'The search found no operator worth trying from here; every legal change was either already measured or judged unhelpful.'
         }
     }
-    return { strategy: requested, candidates }
+    return { strategy: requested, candidates, inconsistentSelections: inconsistent }
 }
 
 export const applyStudioOperator = async (designInput: unknown, crewInput: unknown, operatorInput: unknown) => {

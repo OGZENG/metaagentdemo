@@ -20,7 +20,13 @@ import {
  * which is what makes the comparison meaningful.
  */
 
-export const SEARCH_STRATEGIES = ['random', 'greedy', 'evidence_guided'] as const
+/**
+ * `evidence_guided_v2` is the evidence-guided strategy with two fixes found in
+ * the thesis experiments: every legal operator is shown with its consequence,
+ * and each selection must name the operator type it refers to, which is
+ * checked against the index before the operator is applied.
+ */
+export const SEARCH_STRATEGIES = ['random', 'greedy', 'evidence_guided', 'evidence_guided_v2'] as const
 export type SearchStrategy = (typeof SEARCH_STRATEGIES)[number]
 
 export const RunEvidenceType = z.object({
@@ -102,7 +108,6 @@ export const scoreOperator = (operator: CrewOperator, ir: CrewIR, evidence: RunE
     if (executionBroken) {
         if (operator.type === 'merge_tasks') return { score: 8, rationale: 'Execution failures usually come from too many hand-offs.' }
         if (operator.type === 'remove_task') return { score: 7, rationale: 'Removing a step reduces the number of ways a run can break.' }
-        if (family === 'cost') return { score: -5, rationale: 'Cost tuning is unsafe while runs still fail.' }
     }
 
     if (!healthy) {
@@ -111,14 +116,12 @@ export const scoreOperator = (operator: CrewOperator, ir: CrewIR, evidence: RunE
         if (operator.type === 'add_router' && mentions(evidence.evaluatorIssues, 'intent')) {
             return { score: 6, rationale: 'Evaluator feedback mentions intent handling, which routing addresses.' }
         }
-        if (family === 'cost') return { score: -3, rationale: 'Do not trade quality away before the baseline is healthy.' }
         if (operator.type === 'remove_task') return { score: -2, rationale: 'Removing work is risky while acceptance is failing.' }
         return { score: 1, rationale: 'Neutral structural exploration.' }
     }
 
     // Healthy baseline: buy efficiency without losing behaviour.
     if (operator.type === 'merge_tasks') return { score: 8, rationale: 'Merging independent tasks removes a model call at equal coverage.' }
-    if (operator.type === 'downgrade_model') return { score: 7, rationale: 'A healthy step is a candidate for the cheaper model tier.' }
     if (operator.type === 'parallelize_task') return { score: 6, rationale: 'Shortening the critical path lowers latency at equal cost.' }
     if (operator.type === 'remove_task') return { score: 5, rationale: 'A step that never changed the outcome can be dropped.' }
     if (operator.type === 'add_validator') return { score: -2, rationale: 'The run is already healthy; another call would only add cost.' }
@@ -248,7 +251,41 @@ export const OperatorSelectionType = z.object({
         .default([])
 })
 
-export const promptPatchToOperator = (patch: { agentId: string; goal: string; guardrails: string[] }): CrewOperator =>
+export const OperatorSelectionV2Type = OperatorSelectionType.extend({
+    selections: z
+        .array(
+            z.object({
+                index: z.number().int().min(0),
+                /** must equal the type of the operator at `index` */
+                operatorType: z.string().trim().min(1),
+                /** what the crew will do differently afterwards, in one sentence */
+                expectedEffect: z.string().trim().min(1),
+                rationale: z.string().trim().min(1)
+            })
+        )
+        .max(6)
+        .default([])
+})
+
+/**
+ * Keeps only selections whose declared operator type matches the operator the
+ * index points to. A mismatch means the model reasoned about one change and
+ * selected another; applying it would measure something nobody intended.
+ */
+export const checkSelections = <T extends { index: number; operatorType: string }>(legal: ScoredOperator[], selections: T[]) => {
+    const accepted: T[] = []
+    const rejected: (T & { reason: string })[] = []
+    for (const selection of selections) {
+        const candidate = legal[selection.index]
+        if (!candidate) rejected.push({ ...selection, reason: `index ${selection.index} is not in the legal list` })
+        else if (candidate.operator.type !== selection.operatorType.trim())
+            rejected.push({ ...selection, reason: `index ${selection.index} is ${candidate.operator.type}, not ${selection.operatorType}` })
+        else accepted.push(selection)
+    }
+    return { accepted, rejected }
+}
+
+export const promptPatchToOperator =(patch: { agentId: string; goal: string; guardrails: string[] }): CrewOperator =>
     CrewOperatorType.parse({
         type: 'rewrite_prompt',
         agentIds: [patch.agentId],

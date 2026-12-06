@@ -22,8 +22,6 @@ export const OPERATOR_TYPES = [
     'remove_router',
     'bind_tool',
     'unbind_tool',
-    'downgrade_model',
-    'upgrade_model',
     'rewrite_prompt'
 ] as const
 
@@ -238,13 +236,6 @@ const unbindTool = (ir: CrewIR, operator: CrewOperator) => {
     return ir
 }
 
-const setModelTier = (ir: CrewIR, operator: CrewOperator, tier: CrewAgent['modelTier']) => {
-    const agent = requireAgent(ir, operator.agentIds[0])
-    if (agent.modelTier === tier) throw new OperatorNotApplicable(`${agent.id} already runs on the ${tier} tier.`)
-    agent.modelTier = tier
-    return ir
-}
-
 const rewritePrompt = (ir: CrewIR, operator: CrewOperator) => {
     const agent = requireAgent(ir, operator.agentIds[0])
     if (!operator.goal && !operator.guardrails.length) throw new OperatorNotApplicable('rewrite_prompt needs a goal or guardrails.')
@@ -295,12 +286,6 @@ export const applyOperator = (
         case 'unbind_tool':
             mutated = unbindTool(draft, operator)
             break
-        case 'downgrade_model':
-            mutated = setModelTier(draft, operator, 'cheap')
-            break
-        case 'upgrade_model':
-            mutated = setModelTier(draft, operator, 'default')
-            break
         case 'rewrite_prompt':
             mutated = rewritePrompt(draft, operator)
             break
@@ -345,10 +330,6 @@ export const describeOperator = (operator: CrewOperator) => {
             return `Give ${operator.agentIds[0]} access to ${operator.tool}`
         case 'unbind_tool':
             return `Remove ${operator.tool} from ${operator.agentIds[0]}`
-        case 'downgrade_model':
-            return `Run ${operator.agentIds[0]} on the cheap model tier`
-        case 'upgrade_model':
-            return `Run ${operator.agentIds[0]} on the default model tier`
         case 'rewrite_prompt':
             return `Rewrite the contract of ${operator.agentIds[0]}`
         default:
@@ -356,11 +337,46 @@ export const describeOperator = (operator: CrewOperator) => {
     }
 }
 
+/**
+ * What an operator does to the crew, spelled out as a consequence. A bare
+ * "Remove X from Y" next to a failure that mentions X was read by the model as
+ * "do something about X": in the first experiments it picked unbind_tool eight
+ * times out of nine while arguing that the tool had to be kept or used.
+ */
+export const describeOperatorEffect = (operator: CrewOperator) => {
+    switch (operator.type) {
+        case 'merge_tasks':
+            return `One agent performs both tasks ${operator.taskIds.join(' and ')} in a single model call; one hand-off disappears.`
+        case 'merge_agents':
+            return `Agent ${operator.agentIds[1]} disappears; ${operator.agentIds[0]} takes over its tasks, tools and guardrails.`
+        case 'remove_task':
+            return `Task ${operator.taskIds[0]} and its output disappear; downstream tasks receive its inputs instead.`
+        case 'add_validator':
+            return 'An extra agent checks the final answer against the criteria and rewrites it; one more model call per request.'
+        case 'parallelize_task':
+            return `Task ${operator.taskIds[0]} no longer waits for, or receives, the output of its dependencies.`
+        case 'sequentialize_task':
+            return `Task ${operator.taskIds[0]} waits for and receives the output of ${operator.taskIds[1]}.`
+        case 'add_router':
+            return 'A router sends each request to exactly one entry task; the other branches do not run for that request.'
+        case 'remove_router':
+            return 'All entry tasks run for every request; nothing is skipped by routing any more.'
+        case 'bind_tool':
+            return `${operator.agentIds[0]} gains the ability to call ${operator.tool}. Only useful if no agent that the request reaches can call it yet.`
+        case 'unbind_tool':
+            return `${operator.agentIds[0]} LOSES the ability to call ${operator.tool}; it can no longer call it at all.`
+        case 'rewrite_prompt':
+            return `The goal and guardrails of ${operator.agentIds[0]} are replaced.`
+        default:
+            return ''
+    }
+}
+
 /* ------------------------------------------------------------------ *
  * Enumeration — the legal neighbourhood of an IR
  * ------------------------------------------------------------------ */
 
-export type OperatorFamily = 'structure' | 'routing' | 'binding' | 'cost' | 'prompt'
+export type OperatorFamily = 'structure' | 'routing' | 'binding' | 'prompt'
 
 export const OPERATOR_FAMILY: Record<OperatorType, OperatorFamily> = {
     merge_tasks: 'structure',
@@ -373,8 +389,6 @@ export const OPERATOR_FAMILY: Record<OperatorType, OperatorFamily> = {
     remove_router: 'routing',
     bind_tool: 'binding',
     unbind_tool: 'binding',
-    downgrade_model: 'cost',
-    upgrade_model: 'cost',
     rewrite_prompt: 'prompt'
 }
 
@@ -403,7 +417,6 @@ export const enumerateOperators = (ir: CrewIR, availableToolNames: string[] = []
     else if (ir.tasks.filter((task) => !task.dependsOn.length && task.id !== ir.finalTaskId).length >= 2) push({ type: 'add_router' })
 
     for (const agent of ir.agents) {
-        if (agent.modelTier === 'default') push({ type: 'downgrade_model', agentIds: [agent.id] })
         for (const tool of availableToolNames) {
             if (!agent.tools.includes(tool)) push({ type: 'bind_tool', agentIds: [agent.id], tool })
         }
